@@ -19,6 +19,7 @@ import (
 	"billionmail-core/internal/controller/overview"
 	"billionmail-core/internal/controller/rbac"
 	"billionmail-core/internal/controller/relay"
+	sequences_ctrl "billionmail-core/internal/controller/sequences"
 	"billionmail-core/internal/controller/settings"
 	"billionmail-core/internal/controller/subscribe_list"
 	"billionmail-core/internal/controller/tags"
@@ -333,6 +334,7 @@ var (
 					askai.NewV1(),
 					tags.NewV1(),
 					video_outreach_ctrl.NewV1(),
+					sequences_ctrl.NewV1(),
 				)
 			})
 

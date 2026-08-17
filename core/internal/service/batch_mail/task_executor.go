@@ -746,6 +746,14 @@ func (e *TaskExecutor) processRecipientBatch(ctx context.Context, task *entity.E
 
 	updates := make(map[int]int)
 
+	// look the whole batch's contacts up in one query instead of once per
+	// recipient inside personalizeEmail
+	contacts := e.prefetchContacts(ctx, recipients, task.GroupId)
+
+	// recipients that warmup throttling skipped; they are released back to the
+	// pending state so a later pass picks them up
+	var throttled []int
+
 	// submit send task for each recipient
 	for _, recipient := range recipients {
 		// check again if paused or canceled
@@ -785,6 +793,7 @@ func (e *TaskExecutor) processRecipientBatch(ctx context.Context, task *entity.E
 				}
 				// rate limit exceeded, skip this recipient
 				g.Log().Debug(ctx, "Rate limit exceeded for recipient %d, wait for %d seconds after retry, skipping", recipient.Id, waits)
+				throttled = append(throttled, recipient.Id)
 				continue
 			}
 		}
@@ -802,15 +811,12 @@ func (e *TaskExecutor) processRecipientBatch(ctx context.Context, task *entity.E
 			defer sendWg.Done()
 			// print task id
 			//g.Log().Debug(ctx, "current task id", task.Id, "sender-", task.Addresser, "recipient-", recipientBak.Recipient)
-			// personalize content
-			personalized, _ := e.personalizeEmail(ctx, emailContent, task, recipientBak)
-			//personalized := emailContent
-
-			// send email
-			result := e.sendEmail(ctx, task, recipientBak, personalized)
+			// send email; sendEmail personalizes the content itself, so the
+			// raw template is what gets passed down
+			result := e.sendEmail(ctx, task, recipientBak, emailContent, contacts)
 
 			// use sendEmailMock (Don't use in production)
-			// result := e.sendEmailMock(ctx, task, recipientBak, personalized)
+			// result := e.sendEmailMock(ctx, task, recipientBak, emailContent)
 
 			// record send
 			e.rateController.RecordSend()
@@ -865,6 +871,20 @@ func (e *TaskExecutor) processRecipientBatch(ctx context.Context, task *entity.E
 		_, _ = g.DB().Ctx(ctx).Model("recipient_info").Data(data).OnConflict("id").OnDuplicate(g.Map{
 			"sent_time": gdb.Raw("excluded.sent_time"),
 		}).Save()
+	}
+
+	// getNextRecipientBatch already flipped these rows to is_sent=2 (fetched) and
+	// lastId has moved past them, so without this they would never be sent.
+	if len(throttled) > 0 {
+		if _, err := g.DB().Ctx(ctx).Model("recipient_info").
+			WhereIn("id", throttled).
+			Where("is_sent", 2).
+			Data(g.Map{"is_sent": 0}).
+			Update(); err != nil {
+			g.Log().Errorf(ctx, "failed to release %d warmup-throttled recipients: %v", len(throttled), err)
+		} else {
+			g.Log().Debugf(ctx, "released %d warmup-throttled recipients back to pending", len(throttled))
+		}
 	}
 
 	// all tasks submitted, start result processing and channel closure goroutine
@@ -953,17 +973,11 @@ func (e *TaskExecutor) processSendResults(ctx context.Context, resultChan <-chan
 				if err != nil {
 					g.Log().Error(ctx, "batch update recipient status failed: %v", err)
 				} else {
-					// step 2: update each recipient's message ID
-					for id, messageID := range messageIds {
-						// remove message_id external < >
-						messageID = strings.Trim(messageID, "<>")
-						_, err := g.DB().Model("recipient_info").
-							Where("id", id).
-							Data(g.Map{"message_id": messageID}).
-							Update()
-
-						if err != nil {
-							g.Log().Error(ctx, "update recipient(ID:%d) message ID failed: %v", id, err)
+					// step 2: fold every message ID into a single UPDATE ... CASE
+					// rather than one round trip per delivered email
+					if sql, args := buildMessageIDUpdate(messageIds); sql != "" {
+						if _, err := g.DB().Exec(ctx, sql, args...); err != nil {
+							g.Log().Errorf(ctx, "batch update message IDs failed: %v", err)
 						}
 					}
 
@@ -1072,32 +1086,119 @@ func (e *TaskExecutor) processEmailContent(ctx context.Context, content string, 
 	return content
 }
 
-// personalizeEmail personalize email content
-func (e *TaskExecutor) personalizeEmail(ctx context.Context, content string, task *entity.EmailTask, recipient *entity.RecipientInfo) (string, string) {
-
-	var contact entity.Contact
-	// 优先按任务分组精确匹配，再按创建时间倒序获取最新一条
-	q := g.DB().Model("bm_contacts").Where("email", recipient.Recipient)
-	if task.GroupId > 0 {
-		q = q.Where("group_id", task.GroupId)
-	}
-	if err := q.OrderDesc("create_time").Limit(1).Scan(&contact); err != nil {
-		g.Log().Error(ctx, "get contact info failed: %v", err)
+// buildMessageIDUpdate renders one parameterized UPDATE ... CASE statement that
+// writes every message ID in a flush, replacing a round trip per delivered
+// email. Returns an empty statement when there is nothing to write. The pgsql
+// driver rewrites '?' to '$n', so every value stays bound.
+func buildMessageIDUpdate(messageIds map[int]string) (string, []interface{}) {
+	if len(messageIds) == 0 {
+		return "", nil
 	}
 
-	// If no records are found or the grouping does not match, revert to retrieving only the latest record based on the email address.
-	if contact.Id == 0 {
-		if err := g.DB().Model("bm_contacts").Where("email", recipient.Recipient).OrderDesc("create_time").Limit(1).Scan(&contact); err != nil {
-			g.Log().Error(ctx, "fallback get contact by email failed: %v", err)
+	var sql strings.Builder
+	sql.WriteString("UPDATE recipient_info SET message_id = CASE id")
+
+	args := make([]interface{}, 0, len(messageIds)*3)
+	ids := make([]interface{}, 0, len(messageIds))
+
+	for id, messageID := range messageIds {
+		sql.WriteString(" WHEN ? THEN ?")
+		// remove message_id external < >
+		args = append(args, id, strings.Trim(messageID, "<>"))
+		ids = append(ids, id)
+	}
+
+	sql.WriteString(" END WHERE id IN (")
+	sql.WriteString(strings.TrimSuffix(strings.Repeat("?,", len(ids)), ","))
+	sql.WriteString(")")
+
+	return sql.String(), append(args, ids...)
+}
+
+// prefetchContacts loads every contact referenced by a recipient batch in one
+// query, keyed by lower-cased email. Personalizing a batch used to cost one (and
+// on a group miss, two) contact lookups per recipient.
+func (e *TaskExecutor) prefetchContacts(ctx context.Context, recipients []*entity.RecipientInfo, groupId int) map[string]*entity.Contact {
+	emails := make([]string, 0, len(recipients))
+	seen := make(map[string]struct{}, len(recipients))
+
+	for _, r := range recipients {
+		key := strings.ToLower(r.Recipient)
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		emails = append(emails, r.Recipient)
+	}
+
+	if len(emails) == 0 {
+		return nil
+	}
+
+	var rows []*entity.Contact
+	if err := g.DB().Ctx(ctx).Model("bm_contacts").
+		WhereIn("email", emails).
+		OrderDesc("create_time").
+		Scan(&rows); err != nil {
+		g.Log().Errorf(ctx, "prefetch contacts failed, falling back to per-recipient lookups: %v", err)
+		return nil
+	}
+
+	return selectContactsByEmail(rows, groupId)
+}
+
+// selectContactsByEmail picks one contact per email from rows ordered newest
+// first, mirroring the per-recipient lookup it replaces: a row in the task's
+// group wins, otherwise the most recently created row does.
+func selectContactsByEmail(rows []*entity.Contact, groupId int) map[string]*entity.Contact {
+	byEmail := make(map[string]*entity.Contact, len(rows))
+
+	for _, row := range rows {
+		key := strings.ToLower(row.Email)
+		current, ok := byEmail[key]
+		if !ok {
+			byEmail[key] = row
+			continue
+		}
+		if groupId > 0 && row.GroupId == groupId && current.GroupId != groupId {
+			byEmail[key] = row
 		}
 	}
 
-	var emailtask entity.EmailTask
-	err := g.DB().Model("email_tasks").Where("id", task.Id).Scan(&emailtask)
-	if err != nil {
-		g.Log().Error(ctx, "get task info failed: %v", err)
-		emailtask = *task
+	return byEmail
+}
+
+// personalizeEmail personalize email content
+func (e *TaskExecutor) personalizeEmail(ctx context.Context, content string, task *entity.EmailTask, recipient *entity.RecipientInfo, contacts map[string]*entity.Contact) (string, string) {
+
+	var contact entity.Contact
+	if c, ok := contacts[strings.ToLower(recipient.Recipient)]; ok && c != nil {
+		contact = *c
+	} else {
+		// not in the batch prefetch (e.g. contact added mid-run), fall back to a
+		// direct lookup: prefer the task's group, then the most recent record
+		q := g.DB().Model("bm_contacts").Where("email", recipient.Recipient)
+		if task.GroupId > 0 {
+			q = q.Where("group_id", task.GroupId)
+		}
+		if err := q.OrderDesc("create_time").Limit(1).Scan(&contact); err != nil {
+			g.Log().Error(ctx, "get contact info failed: %v", err)
+		}
+
+		// If no records are found or the grouping does not match, revert to retrieving only the latest record based on the email address.
+		if contact.Id == 0 {
+			if err := g.DB().Model("bm_contacts").Where("email", recipient.Recipient).OrderDesc("create_time").Limit(1).Scan(&contact); err != nil {
+				g.Log().Error(ctx, "fallback get contact by email failed: %v", err)
+			}
+		}
 	}
+
+	// The task row can only be edited while the task is paused, and resuming
+	// reloads it into e.taskConfig, so the in-memory copy is authoritative —
+	// re-reading it per recipient was a query per email.
+	emailtask := *task
+
+	var err error
 
 	// Unsubscribe
 	var renderedContent, renderedSubject string
@@ -1177,7 +1278,7 @@ func (e *TaskExecutor) restoreErrorVariables(content string) string {
 }
 
 // sendEmail send email
-func (e *TaskExecutor) sendEmail(ctx context.Context, task *entity.EmailTask, recipient *entity.RecipientInfo, content string) *SendResult {
+func (e *TaskExecutor) sendEmail(ctx context.Context, task *entity.EmailTask, recipient *entity.RecipientInfo, content string, contacts map[string]*entity.Contact) *SendResult {
 	// check if context is canceled
 	select {
 	case <-ctx.Done():
@@ -1196,7 +1297,7 @@ func (e *TaskExecutor) sendEmail(ctx context.Context, task *entity.EmailTask, re
 	}
 
 	// get rendered content and subject
-	renderedContent, renderedSubject := e.personalizeEmail(ctx, content, currentTask, recipient)
+	renderedContent, renderedSubject := e.personalizeEmail(ctx, content, currentTask, recipient, contacts)
 
 	sender, err := mail_service.NewEmailSenderWithLocal(currentTask.Addresser)
 	if err != nil {
@@ -1254,7 +1355,7 @@ func (e *TaskExecutor) sendEmail(ctx context.Context, task *entity.EmailTask, re
 }
 
 // sendEmailMock simulates sending an email and records it in the database.
-func (e *TaskExecutor) sendEmailMock(ctx context.Context, task *entity.EmailTask, recipient *entity.RecipientInfo, content string) *SendResult {
+func (e *TaskExecutor) sendEmailMock(ctx context.Context, task *entity.EmailTask, recipient *entity.RecipientInfo, content string, contacts map[string]*entity.Contact) *SendResult {
 	// Check if the context is canceled
 	select {
 	case <-ctx.Done():
@@ -1268,7 +1369,7 @@ func (e *TaskExecutor) sendEmailMock(ctx context.Context, task *entity.EmailTask
 	}
 
 	// Get the rendered content and subject
-	renderedContent, renderedSubject := e.personalizeEmail(ctx, content, task, recipient)
+	renderedContent, renderedSubject := e.personalizeEmail(ctx, content, task, recipient, contacts)
 
 	sender, err := mail_service.NewEmailSenderWithLocal(task.Addresser)
 	if err != nil {
